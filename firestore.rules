@@ -1,0 +1,105 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function allowed() {
+      return request.auth != null && request.auth.uid in ['Cc651tPKQDbiFPs3darg6z8frli2'];
+    }
+
+    function screenKeys() {
+      return ['preBasic', 'preUnapplied', 'preRosin', 'prePineResin', 'preWater',
+        'frictionUnapplied', 'frictionWater', 'frictionRosin',
+        'pitchingUnapplied', 'pitchingWater', 'pitchingRosin'];
+    }
+
+    function only(obj, fields) {
+      return obj is map && obj.keys().hasOnly(fields) && obj.keys().hasAll(fields);
+    }
+
+    function vas(value) {
+      return value is number && value >= 0 && value <= 100;
+    }
+
+    function basic(p) {
+      return only(p, ['pitchType', 'rosinFrequency', 'rosinReason']) &&
+        p.pitchType is string && p.pitchType.size() <= 160 &&
+        p.rosinReason is string && p.rosinReason.size() <= 500 &&
+        p.rosinFrequency is int && p.rosinFrequency in [5, 25, 50, 75, 95];
+    }
+
+    function validPayload(k, p) {
+      return (k == 'preBasic' && basic(p)) ||
+        (k in ['preUnapplied', 'preRosin', 'prePineResin', 'preWater'] &&
+          only(p, ['npb', 'university', 'mlb']) && vas(p.npb) && vas(p.university) && vas(p.mlb)) ||
+        (k in ['frictionUnapplied', 'frictionWater', 'frictionRosin'] &&
+          only(p, ['slip', 'force']) && vas(p.slip) && vas(p.force)) ||
+        (k in ['pitchingUnapplied', 'pitchingWater', 'pitchingRosin'] &&
+          only(p, ['slip', 'grip', 'force']) && vas(p.slip) && vas(p.grip) && vas(p.force));
+    }
+
+    function matchesReceipt(data, key, version) {
+      return only(data, ['screen', 'version', 'updatedAt', 'updatedBy']) &&
+        data.screen == key && data.version is int && data.version == version &&
+        data.updatedAt == request.time && data.updatedBy == request.auth.uid;
+    }
+
+    function validResponse(id, key, value, version) {
+      return only(value, ['payload', 'version', 'mutationId', 'updatedAt', 'updatedBy']) &&
+        value.version is int && value.version == version &&
+        value.updatedAt == request.time && value.updatedBy == request.auth.uid &&
+        value.mutationId is string && value.mutationId.matches('^[a-f0-9]{32}$') &&
+        validPayload(key, value.payload) &&
+        matchesReceipt(getAfter(/databases/$(database)/documents/participants/$(id)/receipts/$(value.mutationId)).data, key, version);
+    }
+
+    function validChange(id, old, data, keys) {
+      let key = data.changedScreen;
+      return key in screenKeys() && keys.size() == 1 && keys.hasOnly([key]) && key in data &&
+        validResponse(id, key, data[key], (key in old ? old[key].version : 0) + 1);
+    }
+
+    function validMeta(d, id) {
+      return d.participantId == id && id.size() > 0 && id.size() <= 100 &&
+        d.date is string && d.date.matches('^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$') &&
+        d.updatedAt == request.time && d.updatedBy == request.auth.uid;
+    }
+
+    function newParticipant(id) {
+      let d = request.resource.data;
+      let meta = ['participantId', 'date', 'createdAt', 'updatedAt', 'updatedBy', 'changedScreen'];
+      return d.keys().hasAll(meta) && d.createdAt == request.time &&
+        validMeta(d, id) && validChange(id, {}, d, d.keys().removeAll(meta).toSet());
+    }
+
+    function updateParticipant(id) {
+      let before = resource.data;
+      let after = request.resource.data;
+      let changed = after.diff(before).affectedKeys().difference(['updatedAt', 'updatedBy', 'changedScreen'].toSet());
+      return validMeta(after, id) && validChange(id, before, after, changed);
+    }
+
+    function validReceipt(id, mutation) {
+      let d = request.resource.data;
+      let parent = getAfter(/databases/$(database)/documents/participants/$(id)).data;
+      return mutation.matches('^[a-f0-9]{32}$') &&
+        matchesReceipt(d, d.screen, d.version) && d.screen in screenKeys() &&
+        parent.changedScreen == d.screen && parent[d.screen].mutationId == mutation && parent[d.screen].version == d.version &&
+        parent[d.screen].updatedAt == request.time && parent[d.screen].updatedBy == request.auth.uid;
+    }
+
+    match /experimenters/{uid} {
+      // Permission probe for the Web app. The document may be absent.
+      allow get: if allowed() && request.auth.uid == uid;
+    }
+
+    match /participants/{id} {
+      allow read: if allowed();
+      allow create: if allowed() && newParticipant(id);
+      allow update: if allowed() && updateParticipant(id);
+
+      match /receipts/{receipt} {
+        allow get: if allowed();
+        allow create: if allowed() && validReceipt(id, receipt);
+      }
+    }
+  }
+}
